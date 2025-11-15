@@ -3,7 +3,6 @@
  * Run:
  *   ./axon
  */
-
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,7 +64,7 @@ static int num_builtins = sizeof(builtins_list)/sizeof(builtins_list[0]);
 void init_shell();
 void shell_loop(void);
 char *prompt_str();
-char **parse_and_split_chain(char *line, int *num_parts, char **ops); /* returns array of parts; ops holds separators (&&,||,;) */
+char **parse_and_split_chain(char *line, int *num_parts, char **ops);
 char **tokenize_and_expand(char *line, int *background);
 int run_line_with_chaining(char *line);
 int execute_command(char **args, int background, int measure_time);
@@ -97,7 +96,7 @@ int builtin_ps(char **args);
 int builtin_kill(char **args);
 int builtin_pwd(char **args);
 char *env_expand_token(const char *token);
-void load_rc_and_aliases();
+void load_aliases();
 void save_aliases();
 void add_alias(const char *name, const char *value);
 void remove_alias_name(const char *name);
@@ -122,7 +121,7 @@ int main(int argc, char **argv) {
 void init_shell() {
     load_history_file();
 
-    load_rc_and_aliases();
+    load_aliases();
 
     rl_attempted_completion_function = axon_completion;
 
@@ -906,7 +905,6 @@ void print_jobs() {
     }
 }
 
-
 /* -------------------- Signals -------------------- */
 Job* find_job_by_pid(pid_t pid) {
     for (int i = 0; i < job_count; i++) {
@@ -1040,7 +1038,7 @@ void save_aliases() {
     fclose(f);
 }
 
-void load_rc_and_aliases() {
+void load_aliases() {
     const char *home = getenv("HOME");
     if (!home) home = ".";
     char aliaspath[512];
