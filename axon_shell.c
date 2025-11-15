@@ -27,7 +27,6 @@
 #define MAX_ARGS 128
 #define MAX_PIPE_STAGES 32
 #define HISTORY_FILE ".axon_history"
-#define RC_FILE ".axonrc"
 #define ALIAS_FILE ".axon_aliases"
 #define PROMPT_MAX 2048
 #define CMD_MAX_LEN 4096
@@ -121,19 +120,13 @@ int main(int argc, char **argv) {
 /* -------------------- Initialization -------------------- */
 
 void init_shell() {
-    /* Read history */
     load_history_file();
 
-    /* Read rc and aliases */
     load_rc_and_aliases();
 
-    /* Setup readline completion */
     rl_attempted_completion_function = axon_completion;
 
-    /* Setup signal handlers */
     setup_signals();
-
-    /* Initialize job table */
     memset(job_table, 0, sizeof(job_table));
 
     printf("AXON-SHELL v1.1\n");
@@ -261,11 +254,10 @@ char **parse_and_split_chain(char *line, int *num_parts, char **ops) {
 char *env_expand_token(const char *token) {
     if (!token) return NULL;
     size_t len = strlen(token);
-    char *out = malloc(len*3 + 1); /* allocate generous */
+    char *out = malloc(len*3 + 1);
     size_t oi = 0;
     for (size_t i=0;i<len;i++) {
         if (token[i] == '$') {
-            /* parse variable name */
             if (token[i+1] == '{') {
                 size_t j = i+2;
                 while (j < len && token[j] != '}') j++;
@@ -310,12 +302,10 @@ int perform_globbing_and_replace(char ***argv_ptr) {
     char **argv = *argv_ptr;
     glob_t results;
     int changed = 0;
-    /* First count new size */
     char **newargv = malloc(MAX_ARGS * sizeof(char*));
     int ni = 0;
     for (int i=0; argv[i]; i++) {
         if (strpbrk(argv[i], "*?[]") != NULL) {
-            /* glob */
             int flags = 0;
             int ret = glob(argv[i], flags, NULL, &results);
             if (ret == 0) {
@@ -325,7 +315,6 @@ int perform_globbing_and_replace(char ***argv_ptr) {
                 globfree(&results);
                 changed = 1;
             } else {
-                /* no match, keep original */
                 newargv[ni++] = strdup(argv[i]);
             }
         } else {
@@ -333,7 +322,6 @@ int perform_globbing_and_replace(char ***argv_ptr) {
         }
     }
     newargv[ni] = NULL;
-    /* free old argv */
     for (int i=0; argv[i]; i++) free(argv[i]);
     free(argv);
     *argv_ptr = newargv;
@@ -736,7 +724,7 @@ int builtin_help(char **args) {
     printf("  - Command chaining: cmd1 && cmd2  |  cmd1 || cmd2  |  cmd1 ; cmd2\n");
     printf("  - Tab completion (filenames/commands), history search (readline)\n");
     printf("  - Environment ($VAR or ${VAR}) expansion\n");
-    printf("  - Aliases and persistent rc (~/.axonrc) and aliases (~/.axon_aliases)\n");
+    printf("  - Aliases and persistent aliases (~/.axon_aliases)\n");
     printf("  - Globbing: *, ?, [] in arguments\n\n");
 
     printf("Examples:\n");
@@ -1055,38 +1043,6 @@ void save_aliases() {
 void load_rc_and_aliases() {
     const char *home = getenv("HOME");
     if (!home) home = ".";
-    char rcpath[512];
-    snprintf(rcpath, sizeof(rcpath), "%s/%s", home, RC_FILE);
-    FILE *f = fopen(rcpath, "r");
-    if (f) {
-        char line[1024];
-        while (fgets(line, sizeof(line), f)) {
-            char *t = trim_whitespace(line);
-            if (t[0]==0 || t[0]=='#') continue;
-            if (strncmp(t, "alias ", 6)==0) {
-                char *rest = t+6;
-                char *eq = strchr(rest, '=');
-                if (eq) {
-                    *eq = 0;
-                    char *name = trim_whitespace(rest);
-                    char *val = trim_whitespace(eq+1);
-                    if ((val[0]=='\''||val[0]=='"') && val[strlen(val)-1]==val[0]) {
-                        val[strlen(val)-1] = 0; val++;
-                    }
-                    add_alias(name, val);
-                }
-            } else if (strncmp(t, "export ", 7)==0) {
-                char *rest = t+7;
-                char *eq = strchr(rest, '=');
-                if (eq) {
-                    *eq = 0;
-                    setenv(trim_whitespace(rest), trim_whitespace(eq+1), 1);
-                } else setenv(trim_whitespace(rest), "", 1);
-            } else {
-            }
-        }
-        fclose(f);
-    }
     char aliaspath[512];
     snprintf(aliaspath, sizeof(aliaspath), "%s/%s", home, ALIAS_FILE);
     FILE *fa = fopen(aliaspath, "r");
