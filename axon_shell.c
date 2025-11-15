@@ -1,19 +1,8 @@
-/* axon_shell_ext.c
- *
- * AXON-SHELL Extended
- * - Original features: pipes, redirection, job control, signals, history
- * - Added features: tab completion, env expansion, aliases, export/unset/set,
- *   chaining (&& || ;), globbing, history builtin, -c support, time builtin,
- *   background logging, persistent ~/.axonrc and ~/.axon_aliases
- *
- * Compile:
- *   gcc -Wall -Wextra -g axon_shell_ext.c -o axon -lreadline
- *
+/* Compile:
+ *   gcc -Wall -Wextra -g axon_shell.c -o axon -lreadline
  * Run:
  *   ./axon
- *   ./axon -c "ls -la | grep .c"
  */
-
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,8 +10,6 @@
 #include <unistd.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <sys/time.h>
-#include <sys/resource.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <errno.h>
@@ -39,7 +26,6 @@
 #define MAX_ARGS 128
 #define MAX_PIPE_STAGES 32
 #define HISTORY_FILE ".axon_history"
-#define RC_FILE ".axonrc"
 #define ALIAS_FILE ".axon_aliases"
 #define PROMPT_MAX 2048
 #define CMD_MAX_LEN 4096
@@ -69,16 +55,16 @@ static pid_t foreground_pgid = 0;
 static int next_job_id = 1; 
 static Alias *alias_list = NULL;
 static char *builtins_list[] = {
-    "cd","jobs","fg","bg","exit","help","alias","unalias",
-    "export","unset","set","history","time","ps","kill","renice","pwd"
+    "cd","jobs","fg","bg","exit","help","alias",
+    "export","unset","set","history","ps","kill","pwd"
 };
 static int num_builtins = sizeof(builtins_list)/sizeof(builtins_list[0]);
 
 /* Function prototypes */
 void init_shell();
-void shell_loop(int single_command_mode, const char *single_cmd);
+void shell_loop(void);
 char *prompt_str();
-char **parse_and_split_chain(char *line, int *num_parts, char **ops); /* returns array of parts; ops holds separators (&&,||,;) */
+char **parse_and_split_chain(char *line, int *num_parts, char **ops);
 char **tokenize_and_expand(char *line, int *background);
 int run_line_with_chaining(char *line);
 int execute_command(char **args, int background, int measure_time);
@@ -102,19 +88,15 @@ int builtin_bg(char **args);
 int builtin_exit(char **args);
 int builtin_help(char **args);
 int builtin_alias(char **args);
-int builtin_unalias(char **args);
 int builtin_export(char **args);
 int builtin_unset(char **args);
 int builtin_set(char **args);
 int builtin_history(char **args);
-int builtin_timecmd(char **args);
 int builtin_ps(char **args);
 int builtin_kill(char **args);
-int builtin_renice(char **args);
 int builtin_pwd(char **args);
-char *tilde_expand(const char *path);
 char *env_expand_token(const char *token);
-void load_rc_and_aliases();
+void load_aliases();
 void save_aliases();
 void add_alias(const char *name, const char *value);
 void remove_alias_name(const char *name);
@@ -128,15 +110,8 @@ char *read_file_contents(const char *path);
 void load_history_file();
 
 int main(int argc, char **argv) {
-    int single_mode = 0;
-    const char *single_cmd = NULL;
-    if (argc >= 3 && strcmp(argv[1], "-c") == 0) {
-        single_mode = 1;
-        single_cmd = argv[2];
-    }
-
     init_shell();
-    shell_loop(single_mode, single_cmd);
+    shell_loop();
     free_aliases();
     return 0;
 }
@@ -144,19 +119,13 @@ int main(int argc, char **argv) {
 /* -------------------- Initialization -------------------- */
 
 void init_shell() {
-    /* Read history */
     load_history_file();
 
-    /* Read rc and aliases */
-    load_rc_and_aliases();
+    load_aliases();
 
-    /* Setup readline completion */
     rl_attempted_completion_function = axon_completion;
 
-    /* Setup signal handlers */
     setup_signals();
-
-    /* Initialize job table */
     memset(job_table, 0, sizeof(job_table));
 
     printf("AXON-SHELL v1.1\n");
@@ -184,29 +153,14 @@ char *prompt_str() {
         else user = "user";
     }
 
-    /* Optional: show git branch (quick stub: check .git) */
-    char gitbranch[128] = "";
-    char gitpath[1024];
-    snprintf(gitpath, sizeof(gitpath), "%s/.git", cwd);
-    DIR *d = opendir(gitpath);
-    if (d) { closedir(d); snprintf(gitbranch, sizeof(gitbranch), " (git)"); }
-
-    snprintf(prompt, sizeof(prompt), "\033[1;32maxon\033[0m:\033[1;34m%s\033[0m%s$ ", cwd, gitbranch);
+    snprintf(prompt, sizeof(prompt), "\033[1;32maxon\033[0m:\033[1;34m%s\033[0m$ ", cwd);
     return prompt;
 }
 
 /* -------------------- MAIN LOOP -------------------- */
 
-void shell_loop(int single_command_mode, const char *single_cmd) {
+void shell_loop(void) {
     char *line = NULL;
-    if (single_command_mode && single_cmd) {
-        /* run the single command and exit */
-        char tmp[CMD_MAX_LEN];
-        strncpy(tmp, single_cmd, sizeof(tmp)-1);
-        tmp[sizeof(tmp)-1] = 0;
-        run_line_with_chaining(tmp);
-        return;
-    }
 
     while (1) {
         char *input = readline(prompt_str());
@@ -248,7 +202,6 @@ char **parse_and_split_chain(char *line, int *num_parts, char **ops) {
     int count = 0;
 
     while (*s) {
-        /* find next operator */
         char *p = s;
         int in_quote = 0;
         while (*p) {
@@ -270,7 +223,6 @@ char **parse_and_split_chain(char *line, int *num_parts, char **ops) {
         parts[count] = part;
         ops[count] = NULL;
 
-        /* Identify operator */
         if (*p == '&' && *(p+1) == '&') {
             ops[count] = strdup("&&");
             p += 2;
@@ -281,7 +233,6 @@ char **parse_and_split_chain(char *line, int *num_parts, char **ops) {
             ops[count] = strdup(";");
             p += 1;
         } else {
-            /* end */
             p = s + len;
         }
         count++;
@@ -302,11 +253,10 @@ char **parse_and_split_chain(char *line, int *num_parts, char **ops) {
 char *env_expand_token(const char *token) {
     if (!token) return NULL;
     size_t len = strlen(token);
-    char *out = malloc(len*3 + 1); /* allocate generous */
+    char *out = malloc(len*3 + 1);
     size_t oi = 0;
     for (size_t i=0;i<len;i++) {
         if (token[i] == '$') {
-            /* parse variable name */
             if (token[i+1] == '{') {
                 size_t j = i+2;
                 while (j < len && token[j] != '}') j++;
@@ -343,25 +293,6 @@ char *env_expand_token(const char *token) {
     return out;
 }
 
-/* Expand ~ at start */
-char *tilde_expand(const char *path) {
-    if (!path) return NULL;
-    if (path[0] != '~') return strdup(path);
-    const char *home = getenv("HOME");
-    if (!home) {
-        struct passwd *pw = getpwuid(getuid());
-        if (pw) home = pw->pw_dir;
-        else home = "";
-    }
-    char *res = malloc(strlen(home) + strlen(path));
-    if (path[1] == '/' || path[1] == 0) {
-        sprintf(res, "%s%s", home, path+1);
-    } else {
-        sprintf(res, "%s", path); 
-    }
-    return res;
-}
-
 /* Given an argv array (NULL terminated), perform globbing: if any arg has wildcard, expand it.
  * Replaces *argv_ptr with new malloced argv (caller must free).
  * Returns 1 if changed else 0.
@@ -370,12 +301,10 @@ int perform_globbing_and_replace(char ***argv_ptr) {
     char **argv = *argv_ptr;
     glob_t results;
     int changed = 0;
-    /* First count new size */
     char **newargv = malloc(MAX_ARGS * sizeof(char*));
     int ni = 0;
     for (int i=0; argv[i]; i++) {
         if (strpbrk(argv[i], "*?[]") != NULL) {
-            /* glob */
             int flags = 0;
             int ret = glob(argv[i], flags, NULL, &results);
             if (ret == 0) {
@@ -385,7 +314,6 @@ int perform_globbing_and_replace(char ***argv_ptr) {
                 globfree(&results);
                 changed = 1;
             } else {
-                /* no match, keep original */
                 newargv[ni++] = strdup(argv[i]);
             }
         } else {
@@ -393,19 +321,17 @@ int perform_globbing_and_replace(char ***argv_ptr) {
         }
     }
     newargv[ni] = NULL;
-    /* free old argv */
     for (int i=0; argv[i]; i++) free(argv[i]);
     free(argv);
     *argv_ptr = newargv;
     return changed;
 }
 
-/* Tokenize a command string into argv array, expand env vars, tilde, and handle background indicator.
+/* Tokenize a command string into argv array, expand env vars, and handle background indicator.
  * Caller must free returned array (and strings in it).
  */
 char **tokenize_and_expand(char *line, int *background) {
     *background = 0;
-    /* First remove final '&' if present (ignoring whitespace) */
     char *s = line;
     size_t L = strlen(line);
     /* trim trailing whitespace */
@@ -416,7 +342,6 @@ char **tokenize_and_expand(char *line, int *background) {
         while (L > 0 && isspace((unsigned char)s[L-1])) s[--L] = 0;
     }
 
-    /* Basic tokenization supporting quotes */
     char **tokens = malloc(MAX_ARGS * sizeof(char*));
     int pos = 0;
     char *p = s;
@@ -441,20 +366,12 @@ char **tokenize_and_expand(char *line, int *background) {
                 else buf[bi++] = *p++;
             }
             buf[bi] = 0;
-            /* Check for alias; expansion occurs later by caller's alias check */
             char *expanded = env_expand_token(buf);
-            /* tilde expand if starts with ~ */
-            if (expanded[0] == '~') {
-                char *tmp = tilde_expand(expanded);
-                free(expanded);
-                expanded = tmp;
-            }
             tokens[pos++] = expanded;
         }
     }
     tokens[pos] = NULL;
 
-    /* perform globbing */
     perform_globbing_and_replace(&tokens);
 
     return tokens;
@@ -470,7 +387,6 @@ void setup_redirection_and_modify_args(char **args) {
             if (fd == -1) { perror("axon"); return; }
             dup2(fd, STDIN_FILENO);
             close(fd);
-            /* shift args left from i */
             int j = i;
             while (args[j+2]) { args[j] = args[j+2]; j++; }
             args[j] = NULL;
@@ -503,20 +419,18 @@ void setup_redirection_and_modify_args(char **args) {
 }
 
 /* returns 1 to continue REPL, 0 to exit shell */
+// Execute a single command, handling aliases, background jobs, and process management
 int execute_command(char **args, int background, int measure_time) {
     if (!args || !args[0]) return 1;
 
-    /* Alias expansion for first token only */
     char *alias_val = get_alias_value(args[0]);
     if (alias_val) {
-        /* build new command line by replacing first token with alias value and appending rest */
         char newcmd[CMD_MAX_LEN]; newcmd[0]=0;
         strcat(newcmd, alias_val);
         for (int i=1; args[i]; i++) {
             strcat(newcmd, " ");
             strcat(newcmd, args[i]);
         }
-        /* re-tokenize and run as a pipeline/chainless command */
         int bg = background;
         char **newargv = tokenize_and_expand(newcmd, &bg);
         int ret = execute_command(newargv, bg, measure_time);
@@ -527,14 +441,11 @@ int execute_command(char **args, int background, int measure_time) {
 
     pid_t pid = fork();
     if (pid == 0) {
-        /* Child */
         setpgid(0, 0);
-        /* Restore default signals */
         signal(SIGINT, SIG_DFL);
         signal(SIGTSTP, SIG_DFL);
         signal(SIGCHLD, SIG_DFL);
 
-        /* Setup redirection if present */
         setup_redirection_and_modify_args(args);
 
         if (!background) {
@@ -547,15 +458,12 @@ int execute_command(char **args, int background, int measure_time) {
     } else if (pid < 0) {
         perror("axon");
     } else {
-        /* Parent */
         setpgid(pid, pid);
         if (background) {
             char logfile[256];
             snprintf(logfile, sizeof(logfile), "/tmp/axon_job_%d.log", job_count+1);
-            /* re-open and redirect child stdout/stderr to logfile by launching wrapper? Simpler: tell user log */
             printf("[%d] %d (log: %s)\n", job_count+1, pid, logfile);
             add_job(pid, args[0], RUNNING, logfile);
-            /* no wait */
         } else {
             foreground_pgid = pid;
             tcsetpgrp(STDIN_FILENO, pid);
@@ -573,8 +481,8 @@ int execute_command(char **args, int background, int measure_time) {
 }
 
 /* Execute pipeline string (with pipes '|' present). Returns 1 to continue REPL. */
+// Execute a pipeline of commands connected by pipes
 int execute_pipeline(char *line, int background, int measure_time) {
-    /* Parse pipeline segments separated by | */
     char *copy = strdup(line);
     char *segments[MAX_PIPE_STAGES];
     int n = 0;
@@ -595,7 +503,6 @@ int execute_pipeline(char *line, int background, int measure_time) {
     for (int i=0;i<n;i++) {
         int bg_tmp;
         char **args = tokenize_and_expand(segments[i], &bg_tmp);
-        /* handle builtin-only single segment (no fork) if it's the only segment and builtin */
         if (n==1 && is_builtin(args)) {
             execute_builtin(args);
             for (int j=0; args[j]; j++) free(args[j]);
@@ -605,24 +512,19 @@ int execute_pipeline(char *line, int background, int measure_time) {
 
         pid_t pid = fork();
         if (pid == 0) {
-            /* child */
             if (i == 0) setpgid(0, 0);
             else setpgid(0, pgid);
 
-            /* setup pipes */
             if (i > 0) {
                 dup2(pipes[i-1][0], STDIN_FILENO);
             }
             if (i < n-1) {
                 dup2(pipes[i][1], STDOUT_FILENO);
             }
-            /* close all pipe fds */
             for (int j=0;j<n-1;j++) { close(pipes[j][0]); close(pipes[j][1]); }
 
-            /* redirection in args */
             setup_redirection_and_modify_args(args);
 
-            /* restore default signals */
             signal(SIGINT, SIG_DFL);
             signal(SIGTSTP, SIG_DFL);
             signal(SIGCHLD, SIG_DFL);
@@ -641,7 +543,6 @@ int execute_pipeline(char *line, int background, int measure_time) {
         free(args);
     }
 
-    /* Close pipes in parent */
     for (int i=0;i<n-1;i++) { close(pipes[i][0]); close(pipes[i][1]); }
 
     if (background) {
@@ -685,15 +586,12 @@ int execute_builtin(char **args) {
     if (strcmp(args[0], "exit")==0) return builtin_exit(args);
     if (strcmp(args[0], "help")==0) return builtin_help(args);
     if (strcmp(args[0], "alias")==0) return builtin_alias(args);
-    if (strcmp(args[0], "unalias")==0) return builtin_unalias(args);
     if (strcmp(args[0], "export")==0) return builtin_export(args);
     if (strcmp(args[0], "unset")==0) return builtin_unset(args);
     if (strcmp(args[0], "set")==0) return builtin_set(args);
     if (strcmp(args[0], "history")==0) return builtin_history(args);
-    if (strcmp(args[0], "time")==0) return builtin_timecmd(args);
     if (strcmp(args[0], "ps")==0) return builtin_ps(args);
     if (strcmp(args[0], "kill")==0) return builtin_kill(args);
-    if (strcmp(args[0], "renice")==0) return builtin_renice(args);
     if (strcmp(args[0], "pwd")==0) return builtin_pwd(args);
     return 1;
 }
@@ -712,18 +610,17 @@ int builtin_cd(char **args) {
 }
 
 int builtin_pwd(char **args) {
-    UNUSED(args);
     char cwd[1024];
     if (getcwd(cwd, sizeof(cwd))) printf("%s\n", cwd);
     return 1;
 }
 
 int builtin_jobs(char **args) {
-    UNUSED(args);
     print_jobs();
     return 1;
 }
 
+// Bring a background or stopped job to the foreground
 int builtin_fg(char **args) {
     int job_id = 0;
 
@@ -738,7 +635,6 @@ int builtin_fg(char **args) {
         return 1;
     }
 
-    /* If the job is DONE, remove it and do nothing */
     if (job->state == DONE) {
         printf("axon: fg: job %d already completed\n", job_id);
         remove_job(job_id);
@@ -747,20 +643,17 @@ int builtin_fg(char **args) {
 
     printf("%s\n", job->command);
 
-    /* Resume if stopped */
     if (job->state == STOPPED)
         kill(-job->pgid, SIGCONT);
 
     job->state = RUNNING;
 
-    /* Move to foreground */
     foreground_pgid = job->pgid;
     tcsetpgrp(STDIN_FILENO, job->pgid);
 
     int status;
     pid_t pid;
 
-    /* Wait for ANY child in the job's pgid */
     while ((pid = waitpid(-job->pgid, &status, WUNTRACED)) > 0) {
         if (WIFSTOPPED(status)) {
             job->state = STOPPED;
@@ -776,7 +669,6 @@ int builtin_fg(char **args) {
     tcsetpgrp(STDIN_FILENO, getpgrp());
     foreground_pgid = 0;
 
-    /* Remove job if done */
     if (job->state == DONE)
         remove_job(job_id);
 
@@ -800,14 +692,12 @@ int builtin_bg(char **args) {
 }
 
 int builtin_exit(char **args) {
-    UNUSED(args);
     save_aliases();
     exit(0);
     return 0;
 }
 
 int builtin_help(char **args) {
-    UNUSED(args);
     printf("AXON-SHELL - Help\n\n");
     printf("Built-in commands (name : description):\n");
     printf("  cd [dir]           : Change current directory to 'dir' (defaults to $HOME)\n");
@@ -817,15 +707,12 @@ int builtin_help(char **args) {
     printf("  exit               : Exit the shell (saves aliases)\n");
     printf("  help               : Show this help message\n");
     printf("  alias [name=val]   : Define an alias or list aliases\n");
-    printf("  unalias name       : Remove an alias\n");
     printf("  export NAME=VALUE  : Set environment variable (or list env when no args)\n");
     printf("  unset NAME         : Remove environment variable(s)\n");
     printf("  set                : Show shell/environment variables\n");
     printf("  history [-c]       : Show command history (use -c to clear)\n");
-    printf("  time <command>     : Run a command and report elapsed (real) time\n");
     printf("  ps                 : Run system 'ps' to list processes\n");
     printf("  kill [-SIGN] PID   : Send a signal (default TERM) to PID(s)\n");
-    printf("  renice PRIO PID    : Change priority (niceness) of a process\n");
     printf("  pwd                : Print current working directory\n\n");
 
     printf("Shell features:\n");
@@ -835,8 +722,8 @@ int builtin_help(char **args) {
     printf("  - Job control: stop (Ctrl+Z), foreground/background, job listing\n");
     printf("  - Command chaining: cmd1 && cmd2  |  cmd1 || cmd2  |  cmd1 ; cmd2\n");
     printf("  - Tab completion (filenames/commands), history search (readline)\n");
-    printf("  - Tilde (~) and environment ($VAR or ${VAR}) expansion\n");
-    printf("  - Aliases and persistent rc (~/.axonrc) and aliases (~/.axon_aliases)\n");
+    printf("  - Environment ($VAR or ${VAR}) expansion\n");
+    printf("  - Aliases and persistent aliases (~/.axon_aliases)\n");
     printf("  - Globbing: *, ?, [] in arguments\n\n");
 
     printf("Examples:\n");
@@ -848,22 +735,18 @@ int builtin_help(char **args) {
     return 1;
 }
 
-/* alias name=value  or alias name 'value'  or alias to list */
 int builtin_alias(char **args) {
     if (!args[1]) {
-        /* print aliases */
         Alias *a = alias_list;
         while (a) { printf("alias %s='%s'\n", a->name, a->value); a = a->next; }
         return 1;
     }
-    /* parse name=value */
     for (int i=1; args[i]; i++) {
         char *eq = strchr(args[i], '=');
         if (eq) {
             *eq = 0;
             char *name = args[i];
             char *value = eq+1;
-            /* strip quotes from value if present */
             if (value[0]=='\'' || value[0]=='"') {
                 size_t L = strlen(value);
                 if (L>=2 && value[L-1]==value[0]) {
@@ -873,7 +756,6 @@ int builtin_alias(char **args) {
             }
             add_alias(name, value);
         } else {
-            /* print single alias */
             char *val = get_alias_value(args[i]);
             if (val) printf("alias %s='%s'\n", args[i], val);
             else fprintf(stderr, "axon: alias: %s: not found\n", args[i]);
@@ -882,16 +764,8 @@ int builtin_alias(char **args) {
     return 1;
 }
 
-int builtin_unalias(char **args) {
-    if (!args[1]) { fprintf(stderr, "unalias: usage: unalias name\n"); return 1; }
-    remove_alias_name(args[1]);
-    return 1;
-}
-
-/* export NAME=VALUE or export NAME */
 int builtin_export(char **args) {
     if (!args[1]) {
-        /* print env */
         extern char **environ;
         for (char **e = environ; *e; e++) printf("%s\n", *e);
         return 1;
@@ -915,9 +789,7 @@ int builtin_unset(char **args) {
     return 1;
 }
 
-/* set: prints shell variables (we'll show environment) */
 int builtin_set(char **args) {
-    UNUSED(args);
     extern char **environ;
     for (char **e = environ; *e; e++) printf("%s\n", *e);
     return 1;
@@ -937,35 +809,7 @@ int builtin_history(char **args) {
     return 1;
 }
 
-int builtin_timecmd(char **args) {
-    /* syntax: time <command> ... */
-    if (!args[1]) { fprintf(stderr, "time: usage: time <command>\n"); return 1; }
-    /* build command string from args[1...] */
-    char cmd[CMD_MAX_LEN] = "";
-    for (int i=1; args[i]; i++) {
-        if (i>1) strcat(cmd, " ");
-        strcat(cmd, args[i]);
-    }
-    int bg = 0;
-    char **argv = tokenize_and_expand(cmd, &bg);
-    struct timeval t0, t1;
-    gettimeofday(&t0, NULL);
-    if (is_builtin(argv)) {
-        execute_builtin(argv);
-    } else {
-        execute_command(argv, bg, 1);
-    }
-    gettimeofday(&t1, NULL);
-    double elapsed = (t1.tv_sec - t0.tv_sec) + (t1.tv_usec - t0.tv_usec)/1e6;
-    printf("Elapsed (real): %.6fs\n", elapsed);
-    for (int i=0; argv[i]; i++) free(argv[i]);
-    free(argv);
-    return 1;
-}
-
 int builtin_ps(char **args) {
-    UNUSED(args);
-    /* spawn system ps for simplicity */
     pid_t pid = fork();
     if (pid==0) {
         execlp("ps", "ps", "aux", NULL);
@@ -982,21 +826,12 @@ int builtin_kill(char **args) {
     int sig = SIGTERM;
     int argi = 1;
     if (args[1][0]=='-') {
-        /* maybe -9 form */
         if (args[1][1]) sig = atoi(args[1]+1), argi = 2;
     }
     for (int i=argi; args[i]; i++) {
         pid_t pid = atoi(args[i]);
         if (kill(pid, sig) != 0) perror("axon: kill");
     }
-    return 1;
-}
-
-int builtin_renice(char **args) {
-    if (!args[1] || !args[2]) { fprintf(stderr, "renice: usage: renice priority pid\n"); return 1; }
-    int prio = atoi(args[1]);
-    pid_t pid = atoi(args[2]);
-    if (setpriority(PRIO_PROCESS, pid, prio) != 0) perror("axon: renice");
     return 1;
 }
 
@@ -1070,7 +905,6 @@ void print_jobs() {
     }
 }
 
-
 /* -------------------- Signals -------------------- */
 Job* find_job_by_pid(pid_t pid) {
     for (int i = 0; i < job_count; i++) {
@@ -1089,7 +923,6 @@ Job* find_job_by_pid(pid_t pid) {
 
 
 void sigchld_handler(int sig) {
-    UNUSED(sig);
     int status;
     pid_t pid;
 
@@ -1100,7 +933,7 @@ void sigchld_handler(int sig) {
             continue;
 
         if (WIFEXITED(status) || WIFSIGNALED(status)) {
-            job->state = DONE;    // FIX: mark DONE, do NOT remove here
+            job->state = DONE;
         }
         else if (WIFSTOPPED(status)) {
             job->state = STOPPED;
@@ -1205,45 +1038,9 @@ void save_aliases() {
     fclose(f);
 }
 
-void load_rc_and_aliases() {
+void load_aliases() {
     const char *home = getenv("HOME");
     if (!home) home = ".";
-    char rcpath[512];
-    snprintf(rcpath, sizeof(rcpath), "%s/%s", home, RC_FILE);
-    FILE *f = fopen(rcpath, "r");
-    if (f) {
-        char line[1024];
-        while (fgets(line, sizeof(line), f)) {
-            char *t = trim_whitespace(line);
-            if (t[0]==0 || t[0]=='#') continue;
-            /* If line starts with "alias " emulate alias builtin */
-            if (strncmp(t, "alias ", 6)==0) {
-                char *rest = t+6;
-                char *eq = strchr(rest, '=');
-                if (eq) {
-                    *eq = 0;
-                    char *name = trim_whitespace(rest);
-                    char *val = trim_whitespace(eq+1);
-                    /* strip quotes */
-                    if ((val[0]=='\''||val[0]=='"') && val[strlen(val)-1]==val[0]) {
-                        val[strlen(val)-1] = 0; val++;
-                    }
-                    add_alias(name, val);
-                }
-            } else if (strncmp(t, "export ", 7)==0) {
-                char *rest = t+7;
-                char *eq = strchr(rest, '=');
-                if (eq) {
-                    *eq = 0;
-                    setenv(trim_whitespace(rest), trim_whitespace(eq+1), 1);
-                } else setenv(trim_whitespace(rest), "", 1);
-            } else {
-                /* other rc commands ignored for now */
-            }
-        }
-        fclose(f);
-    }
-    /* load alias file */
     char aliaspath[512];
     snprintf(aliaspath, sizeof(aliaspath), "%s/%s", home, ALIAS_FILE);
     FILE *fa = fopen(aliaspath, "r");
@@ -1316,18 +1113,17 @@ char *trim_whitespace(char *s) {
  *
  * For simplicity we consider builtin return 0 = success else failure.
  */
+// Execute commands with chaining operators (&&, ||, ;)
 int run_line_with_chaining(char *line) {
-    /* parse chain */
     int nparts = 0;
     char *ops[128]; memset(ops,0,sizeof(ops));
     char **parts = parse_and_split_chain(line, &nparts, ops);
-    int last_status = 0; /* 0 success */
+    int last_status = 0;
     for (int i=0;i<nparts;i++) {
         char *part = parts[i];
         char *ptrim = trim_whitespace(part);
         if (ptrim[0]==0) { free(parts[i]); if (ops[i]) free(ops[i]); continue; }
 
-        /* If contains '|' it's a pipeline */
         int bg = 0;
         for (char *c = ptrim; *c; c++) if (*c == '&') { bg = 1; break; }
         int should_run = 1;
@@ -1337,25 +1133,22 @@ int run_line_with_chaining(char *line) {
             else should_run = 1;
         }
         if (!should_run) {
-            last_status = 0; /* skipping considered success for chaining */
+            last_status = 0;
             free(parts[i]); if (ops[i]) free(ops[i]);
             continue;
         }
 
         int measure_time = 0;
-        /* handle pipeline vs single command */
         if (strchr(ptrim, '|')) {
             execute_pipeline(ptrim, bg, measure_time);
             last_status = 0;
         } else {
-            /* tokenize */
             int background = 0;
             char **argv = tokenize_and_expand(ptrim, &background);
             if (!argv || !argv[0]) {
                 last_status = 0;
             } else {
                 if (is_builtin(argv)) {
-                    /* builtins return 1 to continue - but for chaining, we'll treat builtin exit 0 as success */
                     int ret = execute_builtin(argv);
                     last_status = (ret==1) ? 0 : 1;
                 } else {
